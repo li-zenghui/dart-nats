@@ -296,6 +296,7 @@ class Client {
         case 'ws':
           try {
             _wsChannel = WebSocketChannel.connect(uri);
+            await _wsChannel!.ready;
           } catch (e) {
             return false;
           }
