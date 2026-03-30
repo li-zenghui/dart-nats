@@ -21,7 +21,7 @@ class Subscription<T> {
   ///convert from json string to T for structure data
   T Function(String)? jsonDecoder;
 
-  ///constructure
+  ///constructor
   Subscription(this.sid, this.subject, this._client,
       {this.queueGroup, this.jsonDecoder}) {
     _controller = StreamController<Message<T>>();

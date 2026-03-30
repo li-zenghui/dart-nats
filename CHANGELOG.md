@@ -1,3 +1,12 @@
+## 0.6.6
+* Refactor `Client` connection flow for clearer handshake/reconnect behavior.
+* Fix buffered publish replay duplication and add `maxBufferedPublishes`.
+* Fix `pubString(..., header: ...)` to forward headers correctly.
+* Redesign request/reply path to support concurrent in-flight requests.
+* Add `errorStream` for server/protocol error observation.
+* Harden nkeys decode with checksum validation.
+* Reject `registerJsonDecoder<dynamic>`.
+
 ## 0.6.5
 * Issue resolved when app is in background. Thanks nileshsoni97 for contribution.
 

@@ -34,7 +34,7 @@ class Nuid {
     resetSequential();
   }
 
-  ///constructure
+  ///constructor
   Nuid() {
     randomizePrefix();
     resetSequential();
@@ -64,7 +64,6 @@ class Nuid {
 
   ///reset sequential
   void resetSequential() {
-    Random();
     var _rng = Random.secure();
 
     _seq = _rng.nextInt(1 << 31) << 32 | _rng.nextInt(1 << 31);

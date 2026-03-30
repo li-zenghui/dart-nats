@@ -56,13 +56,11 @@ class Header {
 
   /// convert to bytes
   Uint8List toBytes() {
-    var str = '${this.version}\r\n';
-
+    final sb = StringBuffer()..write('$version\r\n');
     headers?.forEach((k, v) {
-      str = str + '$k:$v\r\n';
+      sb.write('$k:$v\r\n');
     });
-
-    return Uint8List.fromList(utf8.encode(str));
+    return Uint8List.fromList(utf8.encode(sb.toString()));
   }
 }
 
@@ -103,7 +101,7 @@ class Message<T> {
   ///Respond to message
   bool respond(Uint8List data) {
     if (replyTo == null || replyTo == '') return false;
-    _client.pub(replyTo, data);
+    _client.pub(replyTo!, data);
     return true;
   }
 

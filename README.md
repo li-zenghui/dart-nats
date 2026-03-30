@@ -1,203 +1,140 @@
-# Deprecated
+# Dart-NATS
+A lightweight NATS client for Dart/Flutter.
 
+This repository has been refactored for better runtime safety, clearer state handling,
+and more predictable reconnect/request behavior.
 
+## Highlights
+- TCP (`nats://`) + TLS (`tls://`) + WebSocket (`ws://`, `wss://`)
+- Publish / Subscribe / Queue Subscribe
+- Request / Reply with concurrent request multiplexing
+- Reconnect and subscription replay
+- Offline publish buffering with configurable cap
+- NKEY/JWT/User-Pass/Token authentication
+- Header support (`HPUB` / `HMSG`)
 
-# Dart-NATS 
-A Dart client for the [NATS](https://nats.io) messaging system. Design to use with Dart and flutter.
-
-### Flutter Web Support by WebSocket 
-```dart
-client.connect(Uri.parse('ws://localhost:80'));
-client.connect(Uri.parse('wss://localhost:443'));
-```
-
-
-### Flutter Other Platform Support both TCP Socket and WebSocket
-```dart
-client.connect(Uri.parse('nats://localhost:4222'));
-client.connect(Uri.parse('tls://localhost:4222'));
-client.connect(Uri.parse('ws://localhost:80'));
-client.connect(Uri.parse('wss://localhost:443'));
-```
-
-### background retry 
-```dart
-  // unawait 
-   client.connect(Uri.parse('nats://localhost:4222'), retry: true, retryCount: -1);
-  
-  // await for connect if need
-   await client.wait4Connected();
-
-   // listen to status stream
-   client.statusStream.lesten((status){
-    // 
-    print(status);
-   });
-```
-
-### Turn off retry and catch exception
-```dart
-try {
-  await client.connect(Uri.parse('nats://localhost:1234'), retry: false);
-} on NatsException {
-  //Error handle
-}
-```
-
-## Dart Examples:
-
-Run the `example/main.dart`:
-
-```
-dart example/main.dart
-```
-
+## Quick Start
 ```dart
 import 'package:dart_nats/dart_nats.dart';
 
-void main() async {
-  var client = Client();
-  client.connect(Uri.parse('nats://localhost'));
-  var sub = client.sub('subject1');
-  await client.pubString('subject1', 'message1');
-  var msg = await sub.stream.first;
+Future<void> main() async {
+  final client = Client();
+  await client.connect(Uri.parse('nats://localhost:4222'));
 
+  final sub = client.sub('demo.hello');
+  await client.pubString('demo.hello', 'hello');
+
+  final msg = await sub.stream.first;
   print(msg.string);
-  client.unSub(sub);
-  client.close();
+
+  await client.close();
 }
 ```
 
-## Flutter Examples:
-
-Import and Declare object
+## Connection Lifecycle
 ```dart
-import 'package:dart_nats/dart_nats.dart' as nats;
+final client = Client();
 
-nats.Client natsClient;
-nats.Subscription fooSub, barSub;
+// Infinite background reconnect
+unawaited(client.connect(
+  Uri.parse('nats://localhost:4222'),
+  retry: true,
+  retryCount: -1,
+  retryInterval: 2,
+));
+
+await client.waitUntilConnected();
+
+client.statusStream.listen((s) {
+  print('status: $s');
+});
+
+client.errorStream.listen((e) {
+  print('nats error: $e');
+});
 ```
 
-Simply connect to server and subscribe to subject
+## Publish Buffering
+When disconnected, publish can be buffered.
+
 ```dart
-void connect() {
-  natsClient = nats.Client();
-  natsClient.connect(Uri.parse('nats://hostname');
-  fooSub = natsClient.sub('foo');
-  barSub = natsClient.sub('bar');
-}
-```
-Use as Stream in StreamBuilder
-```dart
-StreamBuilder(
-  stream: fooSub.stream,
-  builder: (context, AsyncSnapshot<nats.Message> snapshot) {
-    return Text(snapshot.hasData ? '${snapshot.data.string}' : '');
-  },
-),
+final client = Client();
+client.defaultPubBuffer = true;
+client.maxBufferedPublishes = 2048;
+
+await client.pubString('foo.bar', 'queued while disconnected');
 ```
 
-Publish Message
-```dart
-      await natsClient.pubString('subject','message string');
-```
+## Request / Reply
+`request()` now supports concurrent in-flight requests safely.
 
-Request 
 ```dart
-var client = Client();
-client.inboxPrefix = '_INBOX.test_test';
+final client = Client();
 await client.connect(Uri.parse('nats://localhost:4222'));
-var receive = await client.request(
-    'service', Uint8List.fromList('request'.codeUnits));
+
+final m1 = client.requestString('svc.a', 'payload-a');
+final m2 = client.requestString('svc.b', 'payload-b');
+
+final r1 = await m1;
+final r2 = await m2;
+print(r1.string);
+print(r2.string);
 ```
 
-Structure Request 
+## Structured Data
 ```dart
-var client = Client();
-await client.connect(Uri.parse('nats://localhost:4222'));
-client.registerJsonDecoder<Student>(json2Student);
-var receive = await client.requestString<Student>('service', '');
-var student = receive.data;
-
-
-Student json2Student(String json) {
-  return Student.fromJson(jsonDecode(json));
+class Student {
+  final String id;
+  Student(this.id);
+  factory Student.fromJson(Map<String, dynamic> json) => Student(json['id']);
 }
-```
 
-Dispose 
-```dart
-  void dispose() {
-    natsClient.close();
-    super.dispose();
-  }
+Student decodeStudent(String s) {
+  final map = jsonDecode(s) as Map<String, dynamic>;
+  return Student.fromJson(map);
+}
+
+final client = Client();
+client.registerJsonDecoder<Student>(decodeStudent);
+
+await client.connect(Uri.parse('nats://localhost:4222'));
+final sub = client.sub<Student>('student.created');
 ```
 
 ## Authentication
-
-Token Authtication 
 ```dart
-var client = Client();
-client.connect(Uri.parse('nats://localhost'),
-          connectOption: ConnectOption(authToken: 'mytoken'));
-```
+// Token
+await client.connect(
+  Uri.parse('nats://localhost:4222'),
+  connectOption: ConnectOption(authToken: 'mytoken'),
+);
 
-User/Passwore Authentication
-```dart
-var client = Client();
-client.connect(Uri.parse('nats://localhost'),
-          connectOption: ConnectOption(user: 'foo', pass: 'bar'));
-```
+// User/Pass
+await client.connect(
+  Uri.parse('nats://localhost:4222'),
+  connectOption: ConnectOption(user: 'foo', pass: 'bar'),
+);
 
-NKEY Authentication
-```dart
-var client = Client();
-client.seed =
-    'SUACSSL3UAHUDXKFSNVUZRF5UHPMWZ6BFDTJ7M6USDXIEDNPPQYYYCU3VY';
-client.connect(
-  Uri.parse('nats://localhost'),
+// NKEY/JWT
+client.seed = 'SUAXXXXX...';
+await client.connect(
+  Uri.parse('nats://localhost:4222'),
   connectOption: ConnectOption(
-    nkey: 'UDXU4RCSJNZOIQHZNWXHXORDPRTGNJAHAHFRGZNEEJCPQTT2M7NLCNF4',
+    nkey: 'UDXXXXX...',
+    jwt: 'eyJ....',
   ),
 );
 ```
 
-JWT Authentication
-```dart
-var client = Client();
-client.seed =
-    'SUAJGSBAKQHGYI7ZVKVR6WA7Z5U52URHKGGT6ZICUJXMG4LCTC2NTLQSF4';
-client.connect(
-  Uri.parse('nats://localhost'),
-  connectOption: ConnectOption(
-    jwt:
-        '''eyJ0eXAiOiJKV1QiLCJhbGciOiJlZDI1NTE5LW5rZXkifQ.eyJqdGkiOiJBU1pFQVNGMzdKS0dPTFZLTFdKT1hOM0xZUkpHNURJUFczUEpVT0s0WUlDNFFENlAyVFlRIiwiaWF0IjoxNjY0NTI0OTU5LCJpc3MiOiJBQUdTSkVXUlFTWFRDRkUzRVE3RzVPQldSVUhaVVlDSFdSM0dRVERGRldaSlM1Q1JLTUhOTjY3SyIsIm5hbWUiOiJzaWdudXAiLCJzdWIiOiJVQzZCUVY1Tlo1V0pQRUVZTTU0UkZBNU1VMk5NM0tON09WR01DU1VaV1dORUdZQVBNWEM0V0xZUCIsIm5hdHMiOnsicHViIjp7fSwic3ViIjp7fSwic3VicyI6LTEsImRhdGEiOi0xLCJwYXlsb2FkIjotMSwidHlwZSI6InVzZXIiLCJ2ZXJzaW9uIjoyfX0.8Q0HiN0h2tBvgpF2cAaz2E3WLPReKEnSmUWT43NSlXFNRpsCWpmkikxGgFn86JskEN4yast1uSj306JdOhyJBA''',
-  ),
-);
+## Notes
+- If you require strict server ACK behavior for each command, set `ConnectOption(verbose: true)`.
+- When using `retry: true` with `retryCount: -1`, `connect()` can wait forever; run it with `unawaited(...)` for background retry.
+- `registerJsonDecoder<dynamic>` is intentionally rejected.
+- `Nkeys` decoding validates checksum.
+
+## Local Integration Tests
+Tests under `test/` expect local NATS servers from `docker-compose.yml`.
+
+```bash
+docker-compose up
 ```
-
-
-
-
-Full Flutter sample code [example/flutter/main.dart](https://github.com/chartchuo/dart-nats/blob/master/example/flutter/main_dart)
-
-
-## Features
-The following is a list of features currently supported: 
-
-- [x] - Publish
-- [x] - Subscribe, unsubscribe
-- [x] - NUID, Inbox
-- [x] - Reconnect to single server when connection lost and resume subscription
-- [x] - Unsubscribe after N message
-- [x] - Request, Respond
-- [x] - Queue subscribe
-- [x] - Request timeout
-- [x] - Events/status 
-- [x] - Buffering message during reconnect atempts
-- [x] - All authentication models, including NATS 2.0 JWT and nkey
-- [x] - NATS 2.x 
-- [x] - TLS 
-
-Planned:
-- [ ] - Connect to list of servers

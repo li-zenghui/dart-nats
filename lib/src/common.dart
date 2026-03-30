@@ -9,7 +9,7 @@ Map<String, dynamic> _removeNull(Map<String, dynamic> data) {
 
 ///NATS Server Info
 class Info {
-  /// sever id
+  /// server id
   String? serverId;
 
   /// server name
@@ -36,7 +36,7 @@ class Info {
   /// max payload
   int? maxPayload;
 
-  /// nounce
+  /// nonce
   String? nonce;
 
   ///client id assigned by server
@@ -48,7 +48,7 @@ class Info {
   //tls_verify
   //connect_url
 
-  ///constructure
+  ///constructor
   Info(
       {this.serverId,
       this.serverName,
@@ -62,7 +62,7 @@ class Info {
       this.nonce,
       this.clientId});
 
-  ///constructure from json
+  ///constructor from json
   Info.fromJson(Map<String, dynamic> json) {
     serverId = json['server_id'];
     serverName = json['server_name'];
@@ -107,7 +107,7 @@ class ConnectOption {
   /// TLS require or not //not implement yet
   bool? tlsRequired;
 
-  /// Auehtnticatio Token
+  /// Authentication Token
   String? authToken;
 
   /// JWT
@@ -131,7 +131,7 @@ class ConnectOption {
   /// lang??
   String? lang;
 
-  /// sever version
+  /// server version
   String? version;
 
   /// headers
@@ -140,7 +140,7 @@ class ConnectOption {
   ///protocol
   int? protocol;
 
-  ///construcure
+  ///constructor
   ConnectOption(
       {this.verbose = false,
       this.pedantic,
@@ -152,11 +152,11 @@ class ConnectOption {
       this.tlsRequired,
       this.name,
       this.lang = 'dart',
-      this.version = '0.6.0',
+      this.version = '0.6.6',
       this.headers = true,
       this.protocol = 1});
 
-  ///constructure from json
+  ///constructor from json
   ConnectOption.fromJson(Map<String, dynamic> json) {
     verbose = json['verbose'];
     pedantic = json['pedantic'];

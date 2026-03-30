@@ -57,17 +57,20 @@ class Nkeys {
 
   /// new nkeys from seed
   static Nkeys fromSeed(String seed) {
-    var raw = base32.decode(seed);
+    final raw = _decodeBase32Checked(seed);
+    if (raw.length < 34) {
+      throw NkeysException('invalid seed length');
+    }
 
     // Need to do the reverse here to get back to internal representation.
     var b1 = raw[0] & 248; // 248 = 11111000
     var b2 = ((raw[0] & 7) << 5) | ((raw[1] & 248) >> 3); // 7 = 00000111
 
     if (b1 != PrefixByteSeed) {
-      throw Exception(NkeysException('not seed prefix byte'));
+      throw NkeysException('not seed prefix byte');
     }
     if (_checkValidPublicPrefixByte(b2) == PrefixByteUnknown) {
-      throw Exception(NkeysException('not public prefix byte'));
+      throw NkeysException('not public prefix byte');
     }
 
     var rawSeed = raw.sublist(2, 34);
@@ -135,12 +138,12 @@ class Nkeys {
     var r = _decode(publicKey);
     var prefix = r[0][0];
     if (!_checkValidPrefixByte(prefix)) {
-      throw NkeysException('Ivalid Public key');
+      throw NkeysException('Invalid Public key');
     }
 
     var pub = r[1].toList();
     if (pub.length < ed.PublicKeySize) {
-      throw NkeysException('Ivalid Public key');
+      throw NkeysException('Invalid Public key');
     }
     while (pub.length > ed.PublicKeySize) {
       pub.removeLast();
@@ -162,8 +165,13 @@ class Nkeys {
 
 /// return [0]=prefix [1]=byte data [2]=type if prefix is 'S' seed
 List<Uint8List> _decode(String src) {
-  var b = base32.decode(src).toList();
+  var b = _decodeBase32Checked(src).toList();
   var ret = <Uint8List>[];
+  if (b.isEmpty) {
+    ret.add(Uint8List.fromList([PrefixByteUnknown]));
+    ret.add(Uint8List(0));
+    return ret;
+  }
 
   var prefix = b[0];
   if (_checkValidPrefixByte(prefix)) {
@@ -176,6 +184,12 @@ List<Uint8List> _decode(String src) {
   // Might be a seed.
   // Need to do the reverse here to get back to internal representation.
   var b1 = b[0] & 248; // 248 = 11111000
+  if (b.length < 2) {
+    ret.add(Uint8List.fromList([PrefixByteUnknown]));
+    b.removeAt(0);
+    ret.add(Uint8List.fromList(b));
+    return ret;
+  }
   var b2 = ((b[0] & 7) << 5) | ((b[1] & 248) >> 3); // 7 = 00000111
 
   if (b1 == PrefixByteSeed) {
@@ -191,6 +205,29 @@ List<Uint8List> _decode(String src) {
   b.removeAt(0);
   ret.add(Uint8List.fromList(b));
   return ret;
+}
+
+Uint8List _decodeBase32Checked(String src) {
+  late Uint8List raw;
+  try {
+    raw = base32.decode(src);
+  } catch (_) {
+    throw NkeysException('invalid base32 encoding');
+  }
+
+  if (raw.length < 3) {
+    throw NkeysException('invalid encoded length');
+  }
+
+  final payload = raw.sublist(0, raw.length - 2);
+  final checksum = raw.sublist(raw.length - 2);
+  final expected = _crc16(payload);
+
+  if (checksum[0] != expected[0] || checksum[1] != expected[1]) {
+    throw NkeysException('invalid checksum');
+  }
+
+  return Uint8List.fromList(payload);
 }
 
 int _checkValidPublicPrefixByte(int prefix) {
@@ -261,7 +298,7 @@ String _encodeSeed(int public, List<int> src) {
   }
 
   if (src.length != 32) {
-    throw NkeysException('Invalid src langth');
+    throw NkeysException('Invalid src length');
   }
 
   // In order to make this human printable for both bytes, we need to do a little

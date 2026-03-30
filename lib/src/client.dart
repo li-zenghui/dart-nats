@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -12,10 +13,9 @@ import 'message.dart';
 import 'nkeys.dart';
 import 'subscription.dart';
 
-enum _ReceiveState {
-  idle, //op=msg -> msg
-  msg, //newline -> idle
-}
+part 'client_connection.dart';
+part 'client_protocol_parser.dart';
+part 'client_request_mux.dart';
 
 ///status of the nats client
 enum Status {
@@ -39,9 +39,6 @@ enum Status {
 
   ///connecting by connect() method
   connecting,
-
-  // draining_subs,
-  // draining_pubs,
 }
 
 enum _ClientStatus {
@@ -51,54 +48,78 @@ enum _ClientStatus {
 }
 
 class _Pub {
-  final String? subject;
-  final List<int> data;
+  final String subject;
+  final Uint8List data;
   final String? replyTo;
+  final Header? header;
 
-  _Pub(this.subject, this.data, this.replyTo);
+  _Pub(this.subject, this.data, this.replyTo, this.header);
 }
 
 ///NATS client
 class Client {
-  var _ackStream = StreamController<bool>.broadcast();
   _ClientStatus _clientStatus = _ClientStatus.init;
-  WebSocketChannel? _wsChannel;
-  Socket? _tcpSocket;
-  SecureSocket? _secureSocket;
+
+  final _transport = _TransportState();
+  final _protocolBuffer = _ProtocolBuffer();
+  final _requestMux = _RequestMux(() => Nuid().next());
+
   bool _tlsRequired = false;
-  bool _retry = false;
 
-  Info _info = Info();
-  late Completer _pingCompleter;
-  late Completer _connectCompleter;
-
-  /// Error handler for websocket errors
-  Function(dynamic) wsErrorHandler = (e) {
-    throw NatsException('listen ws error: $e');
-  };
+  final _statusController = StreamController<Status>.broadcast();
+  final _errorController = StreamController<NatsException>.broadcast();
 
   var _status = Status.disconnected;
 
   /// true if connected
   bool get connected => _status == Status.connected;
 
-  final _statusController = StreamController<Status>.broadcast();
-
-  var _channelStream = StreamController();
-
   ///status of the client
   Status get status => _status;
-
-  /// accept bad certificate NOT recomend to use in production
-  bool acceptBadCert = false;
 
   /// Stream status for status update
   Stream<Status> get statusStream => _statusController.stream;
 
-  var _connectOption = ConnectOption();
+  /// Stream for server/protocol errors
+  Stream<NatsException> get errorStream => _errorController.stream;
+
+  /// Error handler for websocket errors
+  Function(dynamic) wsErrorHandler = (e) {
+    throw NatsException('listen ws error: $e');
+  };
+
+  /// accept bad certificate NOT recomend to use in production
+  bool acceptBadCert = false;
 
   ///SecurityContext
   SecurityContext? securityContext;
+
+  var _connectOption = ConnectOption();
+
+  bool _retry = false;
+  int _retryInterval = 10;
+  int _retryCount = 3;
+  int _timeout = 5;
+  Uri? _lastUri;
+
+  bool _reconnectLoopRunning = false;
+  bool _closeRequested = false;
+  bool _handshakeDone = false;
+
+  final _ioMutex = Mutex();
+  final _incomingMutex = Mutex();
+
+  final _ackWaiters = Queue<Completer<bool>>();
+  final _pongWaiters = Queue<Completer<void>>();
+
+  Completer<void>? _handshakeCompleter;
+
+  NatsException? _lastServerError;
+
+  Info _info = Info();
+
+  ///server info
+  Info? get info => _info;
 
   Nkeys? _nkeys;
 
@@ -113,83 +134,312 @@ class Client {
   }
 
   final _jsonDecoder = <Type, dynamic Function(String)>{};
-  // final _jsonEncoder = <Type, String Function(Type)>{};
 
   /// add json decoder for type <T>
   void registerJsonDecoder<T>(T Function(String) f) {
     if (T == dynamic) {
-      NatsException('can not register dyname type');
+      throw NatsException('can not register dynamic type');
     }
     _jsonDecoder[T] = f;
   }
 
-  /// add json encoder for type <T>
-  // void registerJsonEncoder<T>(String Function(T) f) {
-  //   if (T == dynamic) {
-  //     NatsException('can not register dyname type');
-  //   }
-  //   _jsonEncoder[T] = f as String Function(Type);
-  // }
-
-  ///server info
-  Info? get info => _info;
-
   final _subs = <int, Subscription>{};
-  final _backendSubs = <int, bool>{};
-  final _pubBuffer = <_Pub>[];
-
   int _ssid = 0;
 
-  List<int> _buffer = [];
-  _ReceiveState _receiveState = _ReceiveState.idle;
-  String _receiveLine1 = '';
+  final _pubBuffer = <_Pub>[];
+
+  ///default buffer action for pub
+  bool defaultPubBuffer = true;
+
+  /// max buffered publish commands while disconnected
+  int maxBufferedPublishes = 1024;
+
+  var _inboxPrefix = '_INBOX';
+
+  /// Set Inbox prefix (default '_INBOX').
+  ///
+  /// Can only be changed before connecting.
+  set inboxPrefix(String i) {
+    if (_clientStatus == _ClientStatus.used) {
+      throw NatsException('inbox prefix can not change when connection in use');
+    }
+    _inboxPrefix = i;
+  }
+
+  /// Get Inbox prefix (default '_INBOX').
+  String get inboxPrefix => _inboxPrefix;
+
   Future _sign() async {
     if (_info.nonce != null && _nkeys != null) {
-      var sig = _nkeys?.sign(utf8.encode(_info.nonce!));
-
+      final sig = _nkeys?.sign(utf8.encode(_info.nonce!));
       _connectOption.sig = base64.encode(sig!);
     }
   }
 
   ///NATS Client Constructor
-  Client() {
-    _steamHandle();
+  Client();
+
+  bool _canWrite({bool allowPreConnected = false}) {
+    return _transport.canWrite(status, allowPreConnected: allowPreConnected);
   }
 
-  void _steamHandle() {
-    _channelStream.stream.listen((d) {
-      _buffer.addAll(d);
-      // org code
-      // while (
-      //     _receiveState == _ReceiveState.idle && _buffer.contains(13)) {
-      //   _processOp();
-      // }
+  void _writeLineUnsafe(String str) {
+    _transport.writeLine(str);
+  }
 
-      //Thank aktxyz for contribution
-      while (_receiveState == _ReceiveState.idle && _buffer.contains(13)) {
-        var n13 = _buffer.indexOf(13);
-        var msgFull =
-            String.fromCharCodes(_buffer.take(n13)).toLowerCase().trim();
-        var msgList = msgFull.split(' ');
-        var msgType = msgList[0];
-        //print('... process $msgType ${_buffer.length}');
+  void _writePayloadUnsafe(List<int> payload) {
+    _transport.writePayload(payload);
+  }
 
-        if (msgType == 'msg' || msgType == 'hmsg') {
-          var len = int.parse(msgList.last);
-          if (len > 0 && _buffer.length < (msgFull.length + len + 4)) {
-            break; // not a full payload, go around again
-          }
-        }
-
-        _processOp();
+  Future<bool> _sendLine(
+    String line, {
+    bool expectAck = false,
+    bool allowPreConnected = false,
+    Duration? ackTimeout,
+  }) async {
+    return _ioMutex.protect(() async {
+      if (!_canWrite(allowPreConnected: allowPreConnected)) {
+        return false;
       }
-      // }, onDone: () {
-      //   _setStatus(Status.disconnected);
-      //   close();
-      // }, onError: (err) {
-      //   _setStatus(Status.disconnected);
-      //   close();
+
+      Completer<bool>? ack;
+      if (expectAck) {
+        ack = Completer<bool>();
+        _ackWaiters.addLast(ack);
+      }
+
+      _writeLineUnsafe(line);
+
+      if (!expectAck) {
+        return true;
+      }
+
+      try {
+        return await ack!.future.timeout(
+          ackTimeout ?? Duration(seconds: _timeout),
+          onTimeout: () {
+            _ackWaiters.remove(ack);
+            return false;
+          },
+        );
+      } catch (_) {
+        return false;
+      }
     });
+  }
+
+  Future<void> _sendPingAndWait() async {
+    final pong = Completer<void>();
+    await _ioMutex.protect(() async {
+      if (!_canWrite(allowPreConnected: true)) {
+        throw NatsException('no connection');
+      }
+      _pongWaiters.addLast(pong);
+      _writeLineUnsafe('ping');
+    });
+
+    await pong.future.timeout(Duration(seconds: _timeout));
+  }
+
+  void _onTransportData(dynamic event) {
+    final List<int> chunk;
+    if (event is String) {
+      chunk = utf8.encode(event);
+    } else {
+      chunk = List<int>.from(event as List<int>);
+    }
+    unawaited(_incomingMutex.protect(() async {
+      _protocolBuffer.addChunk(chunk);
+
+      while (_protocolBuffer.canProcessNextOp()) {
+        final op = _protocolBuffer.popNextOp();
+        if (op == null) {
+          break;
+        }
+        try {
+          await _processOp(op);
+        } catch (e) {
+          _emitError(NatsException('protocol error: $e'));
+        }
+      }
+    }));
+  }
+
+  void _onTransportDone() {
+    _handleDisconnected();
+  }
+
+  void _onTransportError(dynamic error) {
+    _emitError(NatsException('transport error: $error'));
+    try {
+      wsErrorHandler(error);
+    } catch (_) {
+      // keep default behavior compatible while still handling disconnect
+    }
+    _handleDisconnected();
+  }
+
+  void _teardownTransportRefs() {
+    _transport.teardown();
+    _handshakeDone = false;
+  }
+
+  Future<void> _closeTransport() async {
+    await _transport.close();
+    _handshakeDone = false;
+  }
+
+  void _completeAllAckWaiters(bool ok) {
+    while (_ackWaiters.isNotEmpty) {
+      final c = _ackWaiters.removeFirst();
+      if (!c.isCompleted) {
+        c.complete(ok);
+      }
+    }
+  }
+
+  void _completeAllPongWaitersWithError(Object error) {
+    while (_pongWaiters.isNotEmpty) {
+      final c = _pongWaiters.removeFirst();
+      if (!c.isCompleted) {
+        c.completeError(error);
+      }
+    }
+  }
+
+  void _failPendingRequests(Object error) {
+    _requestMux.failAll(error);
+  }
+
+  void _handleDisconnected() {
+    if (_closeRequested || status == Status.closed) {
+      return;
+    }
+
+    _teardownTransportRefs();
+    _completeAllAckWaiters(false);
+    _completeAllPongWaitersWithError(NatsException('connection closed'));
+    if (_handshakeCompleter != null && !_handshakeCompleter!.isCompleted) {
+      _handshakeCompleter!.completeError(NatsException('connection closed'));
+    }
+    _handshakeCompleter = null;
+
+    _setStatus(Status.disconnected);
+
+    _failPendingRequests(NatsException('request cancelled: disconnected'));
+
+    if (_retry && _lastUri != null) {
+      // Intentionally run reconnect loop in the background so stream handlers
+      // don't block on reconnect attempts.
+      _startReconnectLoop();
+    }
+
+    _protocolBuffer.clear();
+  }
+
+  Future<bool> _openTransport(Uri uri, {int timeout = 5}) async {
+    try {
+      if (uri.scheme.isEmpty) {
+        throw NatsException('No scheme in uri');
+      }
+
+      _tlsRequired = uri.scheme == 'tls';
+      _handshakeDone = false;
+      _handshakeCompleter = Completer<void>();
+
+      switch (uri.scheme) {
+        case 'wss':
+        case 'ws':
+          try {
+            _transport.wsChannel = WebSocketChannel.connect(uri);
+            await _transport.wsChannel!.ready;
+          } catch (_) {
+            return false;
+          }
+
+          _setStatus(Status.infoHandshake);
+          _transport.wsSubscription = _transport.wsChannel!.stream.listen(
+            _onTransportData,
+            onDone: _onTransportDone,
+            onError: _onTransportError,
+            cancelOnError: true,
+          );
+          break;
+
+        case 'nats':
+        case 'tls':
+          var port = uri.port;
+          if (port == 0) {
+            port = uri.scheme == 'tls' ? 4443 : 4222;
+          }
+
+          _transport.tcpSocket = await Socket.connect(
+            uri.host,
+            port,
+            timeout: Duration(seconds: timeout),
+          );
+
+          _setStatus(Status.infoHandshake);
+          _transport.tcpSubscription = _transport.tcpSocket!.listen(
+            (event) {
+              if (_transport.secureSocket == null) {
+                _onTransportData(event);
+              }
+            },
+            onDone: _onTransportDone,
+            onError: _onTransportError,
+            cancelOnError: true,
+          );
+          break;
+
+        default:
+          throw NatsException('schema ${uri.scheme} not support');
+      }
+
+      await _handshakeCompleter!.future.timeout(
+        Duration(seconds: timeout),
+        onTimeout: () => throw TimeoutException('handshake timeout'),
+      );
+
+      return true;
+    } catch (e) {
+      _teardownTransportRefs();
+      return false;
+    }
+  }
+
+  Future<void> _startReconnectLoop() async {
+    if (_reconnectLoopRunning || _lastUri == null) {
+      return;
+    }
+    _reconnectLoopRunning = true;
+
+    var attempt = 0;
+    while (!_closeRequested && _retry) {
+      if (_retryCount != -1 && attempt >= _retryCount) {
+        _reconnectLoopRunning = false;
+        _emitError(NatsException('can not reconnect ${_lastUri.toString()}'));
+        _setStatus(Status.disconnected);
+        return;
+      }
+
+      _setStatus(Status.reconnecting);
+
+      final ok = await _openTransport(
+        _lastUri!,
+        timeout: _timeout,
+      );
+
+      if (ok) {
+        _reconnectLoopRunning = false;
+        return;
+      }
+
+      attempt++;
+      await Future.delayed(Duration(seconds: _retryInterval));
+    }
+
+    _reconnectLoopRunning = false;
   }
 
   /// Connect to NATS server
@@ -202,454 +452,435 @@ class Client {
     int retryCount = 3,
     SecurityContext? securityContext,
   }) async {
-    this._retry = retry;
-    this.securityContext = securityContext;
-    _connectCompleter = Completer();
-    if (_clientStatus == _ClientStatus.used) {
-      throw Exception(
-          NatsException('client in use. must close before call connect'));
+    if (_clientStatus == _ClientStatus.used && status != Status.closed) {
+      throw NatsException('client in use. must close before call connect');
     }
     if (status != Status.disconnected && status != Status.closed) {
-      return Future.error('Error: status not disconnected and not closed');
+      throw NatsException('status not disconnected and not closed');
     }
+
     _clientStatus = _ClientStatus.used;
-    if (connectOption != null) _connectOption = connectOption;
-    do {
-      _connectLoop(
-        uri,
-        timeout: timeout,
-        retryInterval: retryInterval,
-        retryCount: retryCount,
+    _closeRequested = false;
+    this.securityContext = securityContext;
+
+    _retry = retry;
+    _retryInterval = retryInterval;
+    _retryCount = retryCount;
+    _timeout = timeout;
+    _lastUri = uri;
+
+    if (connectOption != null) {
+      _connectOption = connectOption;
+    }
+
+    var attempt = 0;
+    while (true) {
+      _setStatus(attempt == 0 ? Status.connecting : Status.reconnecting);
+
+      final ok = await _openTransport(uri, timeout: timeout);
+      if (ok) {
+        return;
+      }
+
+      attempt++;
+      if (!retry) {
+        _clientStatus = _ClientStatus.closed;
+        throw NatsException('can not connect ${uri.toString()}');
+      }
+      if (retryCount != -1 && attempt >= retryCount) {
+        _clientStatus = _ClientStatus.closed;
+        throw NatsException('can not connect ${uri.toString()}');
+      }
+
+      await Future.delayed(Duration(seconds: retryInterval));
+    }
+  }
+
+  void _resubscribeAll() {
+    _subs.forEach((sid, sub) {
+      _sendSub(sub.subject, sid, queueGroup: sub.queueGroup);
+    });
+  }
+
+  Future<void> _flushPubBuffer() async {
+    if (_pubBuffer.isEmpty) {
+      return;
+    }
+
+    final buffered = List<_Pub>.from(_pubBuffer);
+    _pubBuffer.clear();
+
+    for (var i = 0; i < buffered.length; i++) {
+      if (!connected) {
+        _pubBuffer.insertAll(0, buffered.sublist(i));
+        break;
+      }
+
+      final p = buffered[i];
+      final ok = await _publishNow(
+        p.subject,
+        p.data,
+        replyTo: p.replyTo,
+        header: p.header,
       );
 
-      if (_clientStatus == _ClientStatus.closed || status == Status.closed) {
-        if (!_connectCompleter.isCompleted) {
-          _connectCompleter.complete();
-        }
-        close();
-        _clientStatus = _ClientStatus.closed;
-        return;
+      if (!ok) {
+        _pubBuffer.insertAll(0, buffered.sublist(i));
+        break;
       }
-      if (!this._retry || retryCount != -1) {
-        return _connectCompleter.future;
-      }
-      await for (var s in statusStream) {
-        if (s == Status.disconnected) {
-          break;
-        }
-        if (s == Status.closed) {
-          return;
-        }
-      }
-    } while (this._retry && retryCount == -1);
-    return _connectCompleter.future;
-  }
-
-  void _connectLoop(Uri uri,
-      {int timeout = 5,
-      required int retryInterval,
-      required int retryCount}) async {
-    for (var count = 0;
-        count == 0 || ((count < retryCount || retryCount == -1) && this._retry);
-        count++) {
-      if (count == 0) {
-        _setStatus(Status.connecting);
-      } else {
-        _setStatus(Status.reconnecting);
-      }
-
-      try {
-        if (_channelStream.isClosed) {
-          _channelStream = StreamController();
-        }
-        var sucess = await _connectUri(uri, timeout: timeout);
-        if (!sucess) {
-          await Future.delayed(Duration(seconds: retryInterval));
-          continue;
-        }
-
-        _buffer = [];
-
-        return;
-      } catch (err) {
-        await close();
-        if (!_connectCompleter.isCompleted) {
-          _connectCompleter.completeError(err);
-        }
-        _setStatus(Status.disconnected);
-      }
-    }
-    if (!_connectCompleter.isCompleted) {
-      _clientStatus = _ClientStatus.closed;
-      _connectCompleter
-          .completeError(NatsException('can not connect ${uri.toString()}'));
     }
   }
 
-  Future<bool> _connectUri(Uri uri, {int timeout = 5}) async {
-    try {
-      if (uri.scheme == '') {
-        throw Exception(NatsException('No scheme in uri'));
-      }
-      switch (uri.scheme) {
-        case 'wss':
-        case 'ws':
-          try {
-            _wsChannel = WebSocketChannel.connect(uri);
-            await _wsChannel!.ready;
-          } catch (e) {
-            return false;
-          }
-          if (_wsChannel == null) {
-            return false;
-          }
-          _setStatus(Status.infoHandshake);
-          _wsChannel?.stream.listen((event) {
-            if (_channelStream.isClosed) return;
-            _channelStream.add(event);
-          }, onDone: () {
-            _setStatus(Status.disconnected);
-          }, onError: (e) {
-            close();
-            wsErrorHandler(e);
-          });
-          return true;
-        case 'nats':
-          var port = uri.port;
-          if (port == 0) {
-            port = 4222;
-          }
-          _tcpSocket = await Socket.connect(
-            uri.host,
-            port,
-            timeout: Duration(seconds: timeout),
-          );
-          if (_tcpSocket == null) {
-            return false;
-          }
-          _setStatus(Status.infoHandshake);
-          _tcpSocket!.listen((event) {
-            if (_secureSocket == null) {
-              if (_channelStream.isClosed) return;
-              _channelStream.add(event);
-            }
-          }).onDone(() {
-            _setStatus(Status.disconnected);
-          });
-          return true;
-        case 'tls':
-          _tlsRequired = true;
-          var port = uri.port;
-          if (port == 0) {
-            port = 4443;
-          }
-          _tcpSocket = await Socket.connect(uri.host, port,
-              timeout: Duration(seconds: timeout));
-          if (_tcpSocket == null) break;
-          _setStatus(Status.infoHandshake);
-          _tcpSocket!.listen((event) {
-            if (_secureSocket == null) {
-              if (_channelStream.isClosed) return;
-              _channelStream.add(event);
-            }
-          });
-          return true;
-        default:
-          throw Exception(NatsException('schema ${uri.scheme} not support'));
-      }
-    } catch (e) {
-      return false;
+  void _emitError(NatsException err) {
+    _lastServerError = err;
+    if (!_errorController.isClosed) {
+      _errorController.add(err);
     }
-    return false;
   }
 
-  void _backendSubscriptAll() {
-    _backendSubs.clear();
-    _subs.forEach((sid, s) async {
-      _sub(s.subject, sid, queueGroup: s.queueGroup);
-      // s.backendSubscription = true;
-      _backendSubs[sid] = true;
-    });
-  }
-
-  void _flushPubBuffer() {
-    _pubBuffer.forEach((p) {
-      _pub(p);
-    });
-  }
-
-  void _processOp() async {
-    ///find endline
-    var nextLineIndex = _buffer.indexWhere((c) {
-      if (c == 13) {
-        return true;
-      }
-      return false;
-    });
-    if (nextLineIndex == -1) return;
-    var line =
-        String.fromCharCodes(_buffer.sublist(0, nextLineIndex)); // retest
-    if (_buffer.length > nextLineIndex + 2) {
-      _buffer.removeRange(0, nextLineIndex + 2);
-    } else {
-      _buffer = [];
-    }
-
-    ///decode operation
-    var i = line.indexOf(' ');
-    String op, data;
-    if (i != -1) {
-      op = line.substring(0, i).trim().toLowerCase();
-      data = line.substring(i).trim();
-    } else {
-      op = line.trim().toLowerCase();
-      data = '';
-    }
-
-    ///process operation
-    switch (op) {
+  Future<void> _processOp(_ParsedOp parsed) async {
+    switch (parsed.op) {
       case 'msg':
-        _receiveState = _ReceiveState.msg;
-        _receiveLine1 = line;
-        _processMsg();
-        _receiveLine1 = '';
-        _receiveState = _ReceiveState.idle;
+        _processMsg(parsed.rawLine);
         break;
       case 'hmsg':
-        _receiveState = _ReceiveState.msg;
-        _receiveLine1 = line;
-        _processHMsg();
-        _receiveLine1 = '';
-        _receiveState = _ReceiveState.idle;
+        _processHMsg(parsed.rawLine);
         break;
       case 'info':
-        _info = Info.fromJson(jsonDecode(data));
-        if (_tlsRequired && !(_info.tlsRequired ?? false)) {
-          throw Exception(NatsException('require TLS but server not required'));
-        }
-
-        if ((_info.tlsRequired ?? false) && _tcpSocket != null) {
-          _setStatus(Status.tlsHandshake);
-          var secureSocket = await SecureSocket.secure(
-            _tcpSocket!,
-            context: this.securityContext,
-            onBadCertificate: (certificate) {
-              if (acceptBadCert) return true;
-              return false;
-            },
-          );
-
-          _secureSocket = secureSocket;
-          secureSocket.listen((event) {
-            if (_channelStream.isClosed) return;
-            _channelStream.add(event);
-          }, onError: (error) {
-            print('Socket error: $error');
-            _setStatus(Status.disconnected);
-
-            if (error is TlsException) {
-              this._retry = false;
-              this.close();
-              throw Exception(NatsException(error.message));
-            }
-          });
-        }
-
-        await _sign();
-        _addConnectOption(_connectOption);
-        if (_connectOption.verbose == true) {
-          var ack = await _ackStream.stream.first;
-          if (ack) {
-            _setStatus(Status.connected);
-          } else {
-            _setStatus(Status.disconnected);
-          }
-        } else {
-          _setStatus(Status.connected);
-        }
-        _backendSubscriptAll();
-        _flushPubBuffer();
-        if (!_connectCompleter.isCompleted) {
-          _connectCompleter.complete();
-        }
+        await _processInfo(parsed.data);
         break;
       case 'ping':
-        if (status == Status.connected) {
-          _add('pong');
-        }
+        await _sendLine('pong', allowPreConnected: true);
         break;
       case '-err':
-        // _processErr(data);
-        if (_connectOption.verbose == true) {
-          _ackStream.sink.add(false);
+        final serverErr = parsed.data
+            .replaceAll(RegExp(r"^'+|'+$"), '')
+            .replaceAll(RegExp(r'^"+|"+$'), '');
+        _emitError(
+            NatsException(serverErr.isEmpty ? 'server error' : serverErr));
+
+        if (_ackWaiters.isNotEmpty) {
+          final w = _ackWaiters.removeFirst();
+          if (!w.isCompleted) {
+            w.complete(false);
+          }
+        }
+
+        if (!_handshakeDone && _handshakeCompleter != null) {
+          if (!_handshakeCompleter!.isCompleted) {
+            _handshakeCompleter!.completeError(
+              NatsException(serverErr.isEmpty ? 'connect rejected' : serverErr),
+            );
+          }
         }
         break;
       case 'pong':
-        _pingCompleter.complete();
+        if (_pongWaiters.isNotEmpty) {
+          final waiter = _pongWaiters.removeFirst();
+          if (!waiter.isCompleted) {
+            waiter.complete();
+          }
+        }
         break;
       case '+ok':
-        //do nothing
-        if (_connectOption.verbose == true) {
-          _ackStream.sink.add(true);
+        if (_ackWaiters.isNotEmpty) {
+          final waiter = _ackWaiters.removeFirst();
+          if (!waiter.isCompleted) {
+            waiter.complete(true);
+          }
         }
         break;
     }
   }
 
-  void _processMsg() {
-    var s = _receiveLine1.split(' ');
-    var subject = s[1];
-    var sid = int.parse(s[2]);
-    String? replyTo;
-    int length;
-    if (s.length == 4) {
-      length = int.parse(s[3]);
-    } else {
-      replyTo = s[3];
-      length = int.parse(s[4]);
-    }
-    if (_buffer.length < length) return;
-    var payload = Uint8List.fromList(_buffer.sublist(0, length));
-    // _buffer = _buffer.sublist(length + 2);
-    if (_buffer.length > length + 2) {
-      _buffer.removeRange(0, length + 2);
-    } else {
-      _buffer = [];
+  Future<void> _processInfo(String data) async {
+    _info = Info.fromJson(jsonDecode(data));
+
+    if (_handshakeDone) {
+      return;
     }
 
-    if (_subs[sid] != null) {
-      _subs[sid]?.add(Message(subject, sid, payload, this, replyTo: replyTo));
+    try {
+      if (_tlsRequired && !(_info.tlsRequired ?? false)) {
+        throw NatsException('require TLS but server not required');
+      }
+
+      if ((_info.tlsRequired ?? false) &&
+          _transport.tcpSocket != null &&
+          _transport.secureSocket == null) {
+        _setStatus(Status.tlsHandshake);
+
+        final secureSocket = await SecureSocket.secure(
+          _transport.tcpSocket!,
+          context: securityContext,
+          onBadCertificate: (certificate) {
+            if (acceptBadCert) {
+              return true;
+            }
+            return false;
+          },
+        );
+
+        await _transport.tcpSubscription?.cancel();
+        _transport.tcpSubscription = null;
+
+        _transport.secureSocket = secureSocket;
+        _transport.secureSubscription = secureSocket.listen(
+          _onTransportData,
+          onDone: _onTransportDone,
+          onError: _onTransportError,
+          cancelOnError: true,
+        );
+      }
+
+      await _sign();
+
+      final connectOk = await _sendLine(
+        'connect ${jsonEncode(_connectOption.toJson())}',
+        expectAck: _connectOption.verbose == true,
+        allowPreConnected: true,
+      );
+
+      if (!connectOk) {
+        throw _lastServerError ?? NatsException('connect command rejected');
+      }
+
+      await _sendPingAndWait();
+
+      _handshakeDone = true;
+      _setStatus(Status.connected);
+
+      _resubscribeAll();
+      await _flushPubBuffer();
+
+      if (_handshakeCompleter != null && !_handshakeCompleter!.isCompleted) {
+        _handshakeCompleter!.complete();
+      }
+    } catch (e) {
+      if (_handshakeCompleter != null && !_handshakeCompleter!.isCompleted) {
+        _handshakeCompleter!.completeError(e);
+      }
+      rethrow;
     }
   }
 
-  void _processHMsg() {
-    var s = _receiveLine1.split(' ');
-    var subject = s[1];
-    var sid = int.parse(s[2]);
-    String? replyTo;
-    int length;
-    int headerLength;
-    if (s.length == 5) {
-      headerLength = int.parse(s[3]);
-      length = int.parse(s[4]);
-    } else {
-      replyTo = s[3];
-      headerLength = int.parse(s[4]);
-      length = int.parse(s[5]);
-    }
-    if (_buffer.length < length) return;
-    var header = Uint8List.fromList(_buffer.sublist(0, headerLength));
-    var payload = Uint8List.fromList(_buffer.sublist(headerLength, length));
-    // _buffer = _buffer.sublist(length + 2);
-    if (_buffer.length > length + 2) {
-      _buffer.removeRange(0, length + 2);
-    } else {
-      _buffer = [];
+  void _processMsg(String line) {
+    final s = line.split(RegExp(r'\s+'));
+    if (s.length < 4) {
+      return;
     }
 
-    if (_subs[sid] != null) {
-      var msg = Message(subject, sid, payload, this,
-          replyTo: replyTo, header: Header.fromBytes(header));
-      _subs[sid]?.add(msg);
+    final subject = s[1];
+    final sid = int.tryParse(s[2]);
+    if (sid == null) {
+      return;
     }
+
+    String? replyTo;
+    late final int length;
+
+    if (s.length == 4) {
+      final l = int.tryParse(s[3]);
+      if (l == null) {
+        return;
+      }
+      length = l;
+    } else {
+      replyTo = s[3];
+      final l = int.tryParse(s[4]);
+      if (l == null) {
+        return;
+      }
+      length = l;
+    }
+
+    final payload = _protocolBuffer.popPayload(length);
+    if (payload == null) {
+      return;
+    }
+
+    _subs[sid]?.add(Message(subject, sid, payload, this, replyTo: replyTo));
+  }
+
+  void _processHMsg(String line) {
+    final s = line.split(RegExp(r'\s+'));
+    if (s.length < 5) {
+      return;
+    }
+
+    final subject = s[1];
+    final sid = int.tryParse(s[2]);
+    if (sid == null) {
+      return;
+    }
+
+    String? replyTo;
+    late final int headerLength;
+    late final int length;
+
+    if (s.length == 5) {
+      final hl = int.tryParse(s[3]);
+      final l = int.tryParse(s[4]);
+      if (hl == null || l == null) {
+        return;
+      }
+      headerLength = hl;
+      length = l;
+    } else {
+      replyTo = s[3];
+      final hl = int.tryParse(s[4]);
+      final l = int.tryParse(s[5]);
+      if (hl == null || l == null) {
+        return;
+      }
+      headerLength = hl;
+      length = l;
+    }
+
+    if (headerLength < 0 || length < headerLength) {
+      return;
+    }
+
+    final full = _protocolBuffer.popPayload(length);
+    if (full == null || full.length < headerLength) {
+      return;
+    }
+
+    final header = Uint8List.fromList(full.sublist(0, headerLength));
+    final payload = Uint8List.fromList(full.sublist(headerLength, length));
+
+    final msg = Message(
+      subject,
+      sid,
+      payload,
+      this,
+      replyTo: replyTo,
+      header: Header.fromBytes(header),
+    );
+    _subs[sid]?.add(msg);
   }
 
   /// get server max payload
   int? maxPayload() => _info.maxPayload;
 
   ///ping server current not implement pong verification
-  Future ping() {
-    _pingCompleter = Completer();
-    _add('ping');
-    return _pingCompleter.future;
+  Future ping() async {
+    await _sendPingAndWait();
   }
 
-  void _addConnectOption(ConnectOption c) {
-    _add('connect ' + jsonEncode(c.toJson()));
+  void _bufferPublish(_Pub p) {
+    if (_pubBuffer.length >= maxBufferedPublishes) {
+      _pubBuffer.removeAt(0);
+    }
+    _pubBuffer.add(p);
   }
 
-  ///default buffer action for pub
-  var defaultPubBuffer = true;
+  Future<bool> _publishNow(
+    String subject,
+    Uint8List data, {
+    String? replyTo,
+    Header? header,
+  }) async {
+    return _ioMutex.protect(() async {
+      if (!_canWrite()) {
+        return false;
+      }
+
+      Completer<bool>? ack;
+      if (_connectOption.verbose == true) {
+        ack = Completer<bool>();
+        _ackWaiters.addLast(ack);
+      }
+
+      final headerBytes = header?.toBytes();
+      late final String cmd;
+
+      if (headerBytes != null) {
+        final total = headerBytes.length + data.length;
+        cmd = replyTo == null
+            ? 'hpub $subject ${headerBytes.length} $total'
+            : 'hpub $subject $replyTo ${headerBytes.length} $total';
+        _writeLineUnsafe(cmd);
+        final body = Uint8List(total);
+        body.setRange(0, headerBytes.length, headerBytes);
+        body.setRange(headerBytes.length, total, data);
+        _writePayloadUnsafe(body);
+      } else {
+        cmd = replyTo == null
+            ? 'pub $subject ${data.length}'
+            : 'pub $subject $replyTo ${data.length}';
+        _writeLineUnsafe(cmd);
+        _writePayloadUnsafe(data);
+      }
+
+      if (_connectOption.verbose == true) {
+        try {
+          return await ack!.future.timeout(
+            Duration(seconds: _timeout),
+            onTimeout: () {
+              _ackWaiters.remove(ack);
+              return false;
+            },
+          );
+        } catch (_) {
+          return false;
+        }
+      }
+
+      return true;
+    });
+  }
 
   ///publish by byte (Uint8List) return true if sucess sending or buffering
   ///return false if not connect
-  Future<bool> pub(String? subject, Uint8List data,
-      {String? replyTo, bool? buffer, Header? header}) async {
+  Future<bool> pub(
+    String subject,
+    Uint8List data, {
+    String? replyTo,
+    bool? buffer,
+    Header? header,
+  }) async {
+    if (subject.isEmpty) {
+      throw NatsException('subject is required');
+    }
+
     buffer ??= defaultPubBuffer;
-    if (status != Status.connected) {
+
+    if (!connected) {
       if (buffer) {
-        _pubBuffer.add(_Pub(subject, data, replyTo));
+        _bufferPublish(_Pub(subject, data, replyTo, header));
         return true;
-      } else {
-        return false;
       }
+      return false;
     }
 
-    String cmd;
-    var headerByte = header?.toBytes();
-    if (header == null) {
-      cmd = 'pub';
-    } else {
-      cmd = 'hpub';
-    }
-    cmd += ' $subject';
-    if (replyTo != null) {
-      cmd += ' $replyTo';
-    }
-    if (headerByte != null) {
-      cmd += ' ${headerByte.length}  ${headerByte.length + data.length}';
-      _add(cmd);
-      var dataWithHeader = headerByte.toList();
-      dataWithHeader.addAll(data.toList());
-      _addByte(dataWithHeader);
-    } else {
-      cmd += ' ${data.length}';
-      _add(cmd);
-      _addByte(data);
-    }
-
-    if (_connectOption.verbose == true) {
-      var ack = await _ackStream.stream.first;
-      return ack;
-    }
-    return true;
+    return _publishNow(subject, data, replyTo: replyTo, header: header);
   }
 
   ///publish by string
-  Future<bool> pubString(String subject, String str,
-      {String? replyTo, bool buffer = true, Header? header}) async {
-    return pub(subject, Uint8List.fromList(utf8.encode(str)), replyTo: replyTo, buffer: buffer);
-  }
-
-  Future<bool> _pub(_Pub p) async {
-    if (p.replyTo == null) {
-      _add('pub ${p.subject} ${p.data.length}');
-    } else {
-      _add('pub ${p.subject} ${p.replyTo} ${p.data.length}');
-    }
-    _addByte(p.data);
-    if (_connectOption.verbose == true) {
-      var ack = await _ackStream.stream.first;
-      return ack;
-    }
-    return true;
+  Future<bool> pubString(
+    String subject,
+    String str, {
+    String? replyTo,
+    bool buffer = true,
+    Header? header,
+  }) {
+    return pub(
+      subject,
+      Uint8List.fromList(utf8.encode(str)),
+      replyTo: replyTo,
+      buffer: buffer,
+      header: header,
+    );
   }
 
   T Function(String) _getJsonDecoder<T>() {
-    var c = _jsonDecoder[T];
+    final c = _jsonDecoder[T];
     if (c == null) {
       throw NatsException('no decoder for type $T');
     }
     return c as T Function(String);
   }
-
-  // String Function(dynamic) _getJsonEncoder(Type T) {
-  //   var c = _jsonDecoder[T];
-  //   if (c == null) {
-  //     throw NatsException('no encoder for type $T');
-  //   }
-  //   return c as String Function(dynamic);
-  // }
 
   ///subscribe to subject option with queuegroup
   Subscription<T> sub<T>(
@@ -659,123 +890,71 @@ class Client {
   }) {
     _ssid++;
 
-    //get registered json decoder
     if (T != dynamic && jsonDecoder == null) {
       jsonDecoder = _getJsonDecoder();
     }
 
-    var s = Subscription<T>(_ssid, subject, this,
-        queueGroup: queueGroup, jsonDecoder: jsonDecoder);
+    final s = Subscription<T>(
+      _ssid,
+      subject,
+      this,
+      queueGroup: queueGroup,
+      jsonDecoder: jsonDecoder,
+    );
+
     _subs[_ssid] = s;
-    if (status == Status.connected) {
-      _sub(subject, _ssid, queueGroup: queueGroup);
-      _backendSubs[_ssid] = true;
+
+    if (connected) {
+      _sendSub(subject, _ssid, queueGroup: queueGroup);
     }
+
     return s;
   }
 
-  void _sub(String? subject, int sid, {String? queueGroup}) {
+  void _sendSub(String? subject, int sid, {String? queueGroup}) {
+    if (subject == null) {
+      return;
+    }
+
     if (queueGroup == null) {
-      _add('sub $subject $sid');
+      unawaited(_sendLine('sub $subject $sid'));
     } else {
-      _add('sub $subject $queueGroup $sid');
+      unawaited(_sendLine('sub $subject $queueGroup $sid'));
     }
   }
 
   ///unsubscribe
   bool unSub(Subscription s) {
-    var sid = s.sid;
+    final sid = s.sid;
 
-    if (_subs[sid] == null) return false;
+    if (_subs[sid] == null) {
+      return false;
+    }
+
     _unSub(sid);
     _subs.remove(sid);
     s.close();
-    _backendSubs.remove(sid);
     return true;
   }
 
   ///unsubscribe by id
   bool unSubById(int sid) {
-    if (_subs[sid] == null) return false;
+    if (_subs[sid] == null) {
+      return false;
+    }
     return unSub(_subs[sid]!);
   }
 
-  //todo unsub with max msgs
-
   void _unSub(int sid, {String? maxMsgs}) {
     if (maxMsgs == null) {
-      _add('unsub $sid');
+      unawaited(_sendLine('unsub $sid'));
     } else {
-      _add('unsub $sid $maxMsgs');
+      unawaited(_sendLine('unsub $sid $maxMsgs'));
     }
   }
-
-  void _add(String str) {
-     if (status == Status.closed || status == Status.disconnected) {
-      return;
-     }
-    if (_wsChannel != null) {
-      // if (_wsChannel?.closeCode == null) return;
-      _wsChannel?.sink.add(utf8.encode(str + '\r\n'));
-      return;
-    } else if (_secureSocket != null) {
-      _secureSocket!.add(utf8.encode(str + '\r\n'));
-      return;
-    } else if (_tcpSocket != null) {
-      _tcpSocket!.add(utf8.encode(str + '\r\n'));
-      return;
-    }
-    throw Exception(NatsException('no connection'));
-  }
-
-  void _addByte(List<int> msg) {
-    if (_wsChannel != null) {
-      _wsChannel?.sink.add(msg);
-      _wsChannel?.sink.add(utf8.encode('\r\n'));
-      return;
-    } else if (_secureSocket != null) {
-      _secureSocket?.add(msg);
-      _secureSocket?.add(utf8.encode('\r\n'));
-      return;
-    } else if (_tcpSocket != null) {
-      _tcpSocket?.add(msg);
-      _tcpSocket?.add(utf8.encode('\r\n'));
-      return;
-    }
-    throw Exception(NatsException('no connection'));
-  }
-
-  var _inboxPrefix = '_INBOX';
-
-  /// get Inbox prefix default '_INBOX'
-  set inboxPrefix(String i) {
-    if (_clientStatus == _ClientStatus.used) {
-      throw NatsException('inbox prefix can not change when connection in use');
-    }
-    _inboxPrefix = i;
-    _inboxSubPrefix = null;
-  }
-
-  /// set Inbox prefix default '_INBOX'
-  String get inboxPrefix => _inboxPrefix;
-
-  final _inboxs = <String, Subscription>{};
-  final _mutex = Mutex();
-  String? _inboxSubPrefix;
-  Subscription? _inboxSub;
 
   /// Request will send a request payload and deliver the response message,
   /// TimeoutException on timeout.
-  ///
-  /// Example:
-  /// ```dart
-  /// try {
-  ///   await client.request('service', Uint8List.fromList('request'.codeUnits),
-  ///       timeout: Duration(seconds: 2));
-  /// } on TimeoutException {
-  ///   timeout = true;
-  /// }
-  /// ```
   Future<Message<T>> request<T>(
     String subj,
     Uint8List data, {
@@ -783,47 +962,48 @@ class Client {
     T Function(String)? jsonDecoder,
   }) async {
     if (!connected) {
-      throw NatsException("request error: client not connected");
+      throw NatsException('request error: client not connected');
     }
-    Message resp;
-    //ensure no other request
-    await _mutex.acquire();
-    //get registered json decoder
+
     if (T != dynamic && jsonDecoder == null) {
       jsonDecoder = _getJsonDecoder();
     }
 
-    if (_inboxSubPrefix == null) {
-      if (inboxPrefix == '_INBOX') {
-        _inboxSubPrefix = inboxPrefix + '.' + Nuid().next();
-      } else {
-        _inboxSubPrefix = inboxPrefix;
-      }
-      _inboxSub = sub<T>(_inboxSubPrefix! + '.>', jsonDecoder: jsonDecoder);
+    await _requestMux.ensureInitialized(
+      inboxPrefix: inboxPrefix,
+      subscribe: (subject) => sub<dynamic>(subject),
+    );
+
+    final ticket = _requestMux.createTicket(timeout);
+
+    final sent = await pub(
+      subj,
+      data,
+      replyTo: ticket.inbox,
+      buffer: false,
+    );
+
+    if (!sent) {
+      ticket.cancel();
+      throw NatsException('request error: publish failed');
     }
-    var inbox = _inboxSubPrefix! + '.' + Nuid().next();
-    var stream = _inboxSub!.stream;
 
-    pub(subj, data, replyTo: inbox);
-
+    late final Message resp;
     try {
-      do {
-        resp = await stream.take(1).single.timeout(timeout);
-      } while (resp.subject != inbox);
-    } on TimeoutException {
-      throw TimeoutException('request time > $timeout');
+      resp = await ticket.response;
     } finally {
-      _mutex.release();
+      ticket.cancel();
     }
-    var msg = Message<T>(
+
+    return Message<T>(
       resp.subject,
       resp.sid,
       resp.byte,
       this,
+      replyTo: resp.replyTo,
       header: resp.header,
       jsonDecoder: jsonDecoder,
     );
-    return msg;
   }
 
   /// requestString() helper to request()
@@ -843,41 +1023,50 @@ class Client {
 
   void _setStatus(Status newStatus) {
     _status = newStatus;
-    _statusController.add(newStatus);
+    if (!_statusController.isClosed) {
+      _statusController.add(newStatus);
+    }
   }
 
   /// close connection and cancel all future retries
   Future forceClose() async {
-    this._retry = false;
-    this.close();
+    _retry = false;
+    await close();
   }
 
   ///close connection to NATS server unsub to server but still keep subscription list at client
   Future close() async {
+    _closeRequested = true;
+    _retry = false;
+
     _setStatus(Status.closed);
-    _backendSubs.forEach((_, s) => s = false);
-    _inboxs.clear();
-    await _wsChannel?.sink.close();
-    _wsChannel = null;
-    await _secureSocket?.close();
-    _secureSocket = null;
-    await _tcpSocket?.close();
-    _tcpSocket = null;
-    await _inboxSub?.close();
-    _inboxSub = null;
-    _inboxSubPrefix = null;
-    _buffer = [];
+
+    _completeAllAckWaiters(false);
+    _completeAllPongWaitersWithError(NatsException('client closed'));
+    _failPendingRequests(NatsException('client closed'));
+
+    final requestSub = _requestMux.subscription;
+    await _requestMux.dispose();
+    if (requestSub != null) {
+      _subs.remove(requestSub.sid);
+    }
+
+    await _closeTransport();
+
+    _protocolBuffer.clear();
     _clientStatus = _ClientStatus.closed;
   }
 
   /// discontinue tcpConnect. use connect(uri) instead
   ///Backward compatible with 0.2.x version
-  Future tcpConnect(String host,
-      {int port = 4222,
-      ConnectOption? connectOption,
-      int timeout = 5,
-      bool retry = true,
-      int retryInterval = 10}) {
+  Future tcpConnect(
+    String host, {
+    int port = 4222,
+    ConnectOption? connectOption,
+    int timeout = 5,
+    bool retry = true,
+    int retryInterval = 10,
+  }) {
     return connect(
       Uri(scheme: 'nats', host: host, port: port),
       retry: retry,
@@ -889,7 +1078,9 @@ class Client {
 
   /// close tcp connect Only for testing
   Future<void> tcpClose() async {
-    await _tcpSocket?.close();
+    await _transport.tcpSocket?.close();
+    _teardownTransportRefs();
+    _protocolBuffer.clear();
     _setStatus(Status.disconnected);
   }
 
@@ -898,15 +1089,25 @@ class Client {
     await waitUntil(Status.connected);
   }
 
-  /// wait untril status
+  /// wait until status
   Future<void> waitUntil(Status s) async {
     if (status == s) {
       return;
     }
-    await for (var st in statusStream) {
+    await for (final st in statusStream) {
       if (st == s) {
         break;
       }
     }
+  }
+
+  /// Permanently dispose this client and release all resources.
+  ///
+  /// After calling [dispose], this client instance cannot be reused.
+  /// Use [close] if you intend to reconnect later.
+  Future<void> dispose() async {
+    await close();
+    await _statusController.close();
+    await _errorController.close();
   }
 }
